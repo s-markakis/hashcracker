@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `SECURITY.md` documenting authorized-use scope and hash handling.
 
 ### Fixed
+- **hashcat no longer wedges on heavy stderr.** stdout and stderr were
+  separate pipes but only stdout was drained; a verbose error could fill the
+  stderr buffer and block hashcat until the timeout. stderr is now folded in.
+- `find_wordlists` no longer raises if a wordlist disappears mid-scan.
 - **Passwords containing `:` are no longer truncated.** hashcat now uses
   `--outfile-format 2` (plaintext only) and John output is parsed colon-safely.
 - CI `lint` job now passes — cleared all flake8 findings (unused imports,
@@ -26,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Online lookup default (`online.enabled`) flipped to `false`.
+- hashcat/john argv construction extracted into pure, unit-tested builders
+  (`build_hashcat_cmd`, `build_john_cmd`) so a wrong flag is caught by CI.
 - `hashcat -I` device detection is cached per run instead of re-probed on every
   crack attempt (notable speedup in combo mode).
 - John jumbo detection prefers `--list=build-info` over banner scraping.
