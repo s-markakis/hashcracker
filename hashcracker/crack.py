@@ -133,8 +133,16 @@ def find_wordlists() -> list:
         except PermissionError:
             continue
 
-    # Sort by file size (smallest first for combo mode)
-    return sorted(wordlist_files, key=lambda f: os.path.getsize(f))
+    # Sort by file size (smallest first for combo mode). A wordlist that
+    # vanishes between listing and sizing drops out instead of raising.
+    def _size(path):
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return None
+
+    sized = [(s, f) for f in wordlist_files if (s := _size(f)) is not None]
+    return [f for _, f in sorted(sized)]
 
 
 def find_wordlist() -> Optional[str]:
@@ -179,6 +187,60 @@ def _parse_john_show(stdout: str) -> Optional[str]:
     return None
 
 
+# ─── Command Construction ─────────────────────────────────────────────────────
+
+# Attack modes that consume a wordlist argument (straight, combinator, hybrid).
+_WORDLIST_ATTACK_MODES = (0, 1, 6, 7)
+_MASK_ATTACK_MODE = 3
+
+
+def build_hashcat_cmd(hash_file, outfile, mode, wordlist, *, attack_mode=0,
+                      rules_file=None, mask=None, device_args=(),
+                      session_name=None, show_progress=True, extra_args=()):
+    """Assemble the hashcat argv.
+
+    Pure so the flag layout can be regression-tested without invoking hashcat —
+    a single wrong flag makes cracking fail silently, which no live run catches
+    reliably. ``rules_file`` is trusted as-is: the caller decides it exists.
+    """
+    cmd = ['hashcat', '-m', str(mode), '-a', str(attack_mode), hash_file]
+    if attack_mode in _WORDLIST_ATTACK_MODES and wordlist:
+        cmd.append(wordlist)
+    if attack_mode == _MASK_ATTACK_MODE and mask:
+        cmd.append(mask)
+    if rules_file:
+        cmd.extend(['-r', rules_file])
+    cmd.extend([
+        '-o', outfile,
+        '--outfile-format', '2',  # plaintext only — avoids hash:plain colon ambiguity
+        '--potfile-disable',
+        '--quiet',
+    ])
+    cmd.extend(device_args)
+    if session_name:
+        cmd.extend(['--session', session_name])
+    if show_progress:
+        cmd.extend(['--status', '--status-timer=5'])
+    cmd.extend(extra_args)
+    return cmd
+
+
+def build_john_cmd(john_bin, hash_file, wordlist, *, john_format=None,
+                   is_jumbo=True, rules=False):
+    """Assemble the John the Ripper argv. Pure, for the same reason.
+
+    ``--format`` and ``--rules`` are jumbo-only; on a basic build they are
+    omitted so John still runs instead of erroring out.
+    """
+    cmd = [john_bin, hash_file]
+    if is_jumbo and john_format:
+        cmd.append(f'--format={john_format}')
+    cmd.append(f'--wordlist={wordlist}')
+    if rules and is_jumbo:
+        cmd.append('--rules')
+    return cmd
+
+
 # ─── Hashcat Cracking ─────────────────────────────────────────────────────────
 
 def _stream_hashcat_output(proc):
@@ -216,51 +278,25 @@ def crack_with_hashcat(hash_string, mode, wordlist, timeout_sec=300,
     start_time = time.time()
 
     try:
-        cmd = [
-            'hashcat',
-            '-m', str(mode),
-            '-a', str(attack_mode),
-            hash_file,
-        ]
-
-        # Dictionary or combo attack needs a wordlist
-        if attack_mode in (0, 1, 6, 7) and wordlist:
-            cmd.append(wordlist)
-
-        # Mask attack
-        if attack_mode == 3 and mask:
-            cmd.append(mask)
-
-        # Rules
-        if rules_file and os.path.isfile(rules_file):
-            cmd.extend(['-r', rules_file])
-
-        cmd.extend([
-            '-o', outfile,
-            '--outfile-format', '2',  # plaintext only — avoids hash:plain colon ambiguity
-            '--potfile-disable',
-            '--quiet',
-        ])
-
-        # Device args (GPU/CPU)
-        cmd.extend(_get_hashcat_device_args())
-
-        # Session support
-        if session_name:
-            cmd.extend(['--session', session_name])
-
-        # Progress display
-        if show_progress:
-            cmd.extend(['--status', '--status-timer=5'])
-
-        # Extra args from config
-        cmd.extend(cfg.hashcat_extra_args)
+        cmd = build_hashcat_cmd(
+            hash_file, outfile, mode, wordlist,
+            attack_mode=attack_mode,
+            # Drop a rules file the caller named but that is not there.
+            rules_file=rules_file if (rules_file and os.path.isfile(rules_file)) else None,
+            mask=mask,
+            device_args=_get_hashcat_device_args(),
+            session_name=session_name,
+            show_progress=show_progress,
+            extra_args=cfg.hashcat_extra_args,
+        )
 
         print(f"{C.BLUE}[*] Running: {' '.join(cmd)}{C.RESET}")
 
         if show_progress:
+            # Fold stderr into stdout: a lone undrained stderr pipe can fill and
+            # wedge hashcat until the timeout when it logs heavily.
             proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
             )
             reader = threading.Thread(target=_stream_hashcat_output, args=(proc,), daemon=True)
@@ -325,17 +361,12 @@ def crack_with_john(hash_string, john_format, wordlist, timeout_sec=300,
     start_time = time.time()
 
     try:
-        cmd = [john_bin, hash_file]
-
-        if is_jumbo and john_format:
-            cmd.append(f'--format={john_format}')
-        elif not is_jumbo:
+        if not is_jumbo:
             print(f"{C.YELLOW}[*] Basic John detected (not jumbo). Running without --format.{C.RESET}")
-
-        cmd.append(f'--wordlist={wordlist}')
-
-        if rules and is_jumbo:
-            cmd.append('--rules')
+        cmd = build_john_cmd(
+            john_bin, hash_file, wordlist,
+            john_format=john_format, is_jumbo=is_jumbo, rules=rules,
+        )
 
         print(f"{C.BLUE}[*] Running: {' '.join(cmd)}{C.RESET}")
 
@@ -379,7 +410,7 @@ def resume_session(session_name):
     print(f"{C.BLUE}[*] Running: {' '.join(cmd)}{C.RESET}")
 
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         reader = threading.Thread(target=_stream_hashcat_output, args=(proc,), daemon=True)
         reader.start()
         proc.wait()
